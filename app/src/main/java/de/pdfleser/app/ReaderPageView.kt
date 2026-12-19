@@ -48,6 +48,8 @@ class ReaderPageView(context: Context) : View(context) {
         fun pageHasBookmark(pageIndex: Int): Boolean
         fun cachedImage(frag: ImageFrag, block: ImageBlock): Bitmap?
         fun requestImage(view: ReaderPageView, frag: ImageFrag, block: ImageBlock)
+        /** Der Zeilenumbruch der Anzeige weicht von den berechneten Seiten ab → neu umbrechen. */
+        fun onLayoutMismatch()
     }
 
     var host: Host? = null
@@ -216,8 +218,10 @@ class ReaderPageView(context: Context) : View(context) {
         val hl = h.highlightsFor(f.block).firstOrNull {
             it.matches(blocks) && hit.offset >= it.start && hit.offset < it.end
         } ?: return false
-        val lo = hit.layout.getLineStart(f.startLine)
-        val hi = hit.layout.getLineEnd(f.endLine)
+        val b = blocks.getOrNull(f.block) as? TextBlock ?: return false
+        val lr = linesOf(f, hit.layout, b.text.length) ?: return false
+        val lo = hit.layout.getLineStart(lr[0])
+        val hi = hit.layout.getLineEnd(lr[1])
         selFrag = hit.frag
         selStart = max(hl.start, lo)
         selEnd = min(hl.end, hi)
@@ -251,6 +255,24 @@ class ReaderPageView(context: Context) : View(context) {
 
     private class Hit(val frag: Int, val layout: StaticLayout, val offset: Int, val onText: Boolean)
 
+    /**
+     * Welche Zeilen des Anzeige-Layouts gehören zu diesem Seitenstück? Bestimmt wird das über die
+     * Zeichenpositionen, nicht über die gespeicherten Zeilennummern. Bricht die Anzeige eine Zeile
+     * anders um als die Seitenberechnung (z. B. nach einem Wechsel der Systemschrift oder mit einem
+     * alten gespeicherten Umbruch), fehlt so trotzdem kein Wort – und der Umbruch wird erneuert.
+     */
+    private fun linesOf(f: TextFrag, layout: StaticLayout, len: Int): IntArray? {
+        val n = layout.lineCount
+        if (n == 0) return null
+        if (f.startChar < 0) return if (f.endLine < n) intArrayOf(f.startLine, f.endLine) else null
+        val s = f.startChar.coerceIn(0, len)
+        val e = f.endChar.coerceIn(s, len)
+        val l0 = layout.getLineForOffset(s)
+        val l1 = max(l0, layout.getLineForOffset(max(s, e - 1)))
+        if (l0 != f.startLine || l1 != f.endLine || layout.getLineStart(l0) != s) host?.onLayoutMismatch()
+        return intArrayOf(l0, l1)
+    }
+
     private fun hit(x: Float, y: Float, onlyFrag: Int): Hit? {
         val p = page ?: return null
         val h = host ?: return null
@@ -262,12 +284,12 @@ class ReaderPageView(context: Context) : View(context) {
             if (onlyFrag >= 0 && fi != onlyFrag) continue
             val b = h.pageSet.blocks.getOrNull(f.block) as? TextBlock ?: continue
             val layout = ui.get(f.block, b)
-            if (f.endLine >= layout.lineCount) continue
-            val top = layout.getLineTop(f.startLine).toFloat()
-            val fragH = layout.getLineBottom(f.endLine) - top
+            val lr = linesOf(f, layout, b.text.length) ?: continue
+            val top = layout.getLineTop(lr[0]).toFloat()
+            val fragH = layout.getLineBottom(lr[1]) - top
             if (onlyFrag < 0 && (cy < f.y || cy > f.y + fragH)) continue
             val ly = (cy - f.y + top).coerceIn(top, top + fragH - 1f)
-            val line = layout.getLineForVertical(ly.toInt()).coerceIn(f.startLine, f.endLine)
+            val line = layout.getLineForVertical(ly.toInt()).coerceIn(lr[0], lr[1])
             val off = layout.getOffsetForHorizontal(line, cx)
             val slack = 6f * density
             val onText = cx >= layout.getLineLeft(line) - slack && cx <= layout.getLineRight(line) + slack
@@ -333,8 +355,9 @@ class ReaderPageView(context: Context) : View(context) {
         val f = page?.frags?.getOrNull(selFrag) as? TextFrag ?: return
         val hit = hit(x, y, selFrag) ?: return
         val layout = hit.layout
-        val lo = layout.getLineStart(f.startLine)
-        val hi = layout.getLineEnd(f.endLine)
+        val lr = linesOf(f, layout, layout.text.length) ?: return
+        val lo = layout.getLineStart(lr[0])
+        val hi = layout.getLineEnd(lr[1])
         val w = wordAt(layout.text, hit.offset.coerceIn(lo, maxOf(lo, hi - 1)), refsOf(selFrag))
         val ws = w?.get(0) ?: hit.offset
         val we = w?.get(1) ?: hit.offset
@@ -356,7 +379,8 @@ class ReaderPageView(context: Context) : View(context) {
         val layout = ui.get(f.block, b)
         val text = b.text.substring(selStart, selEnd).replace('\n', ' ').trim()
         if (text.isEmpty()) return
-        val base = layout.getLineTop(f.startLine)
+        val lr = linesOf(f, layout, b.text.length) ?: return
+        val base = layout.getLineTop(lr[0])
         val l0 = layout.getLineForOffset(selStart)
         val l1 = layout.getLineForOffset(maxOf(selStart, selEnd - 1))
         val top = ui.spec.top + f.y + layout.getLineTop(l0) - base
@@ -396,11 +420,11 @@ class ReaderPageView(context: Context) : View(context) {
             if (f is TextFrag) {
                 val b = blocks.getOrNull(f.block) as? TextBlock ?: continue
                 val layout = ui.get(f.block, b)
-                if (f.endLine >= layout.lineCount) continue
-                val lt = layout.getLineTop(f.startLine).toFloat()
-                val lb = layout.getLineBottom(f.endLine).toFloat()
-                val lo = layout.getLineStart(f.startLine)
-                val hi = layout.getLineEnd(f.endLine)
+                val lr = linesOf(f, layout, b.text.length) ?: continue
+                val lt = layout.getLineTop(lr[0]).toFloat()
+                val lb = layout.getLineBottom(lr[1]).toFloat()
+                val lo = layout.getLineStart(lr[0])
+                val hi = layout.getLineEnd(lr[1])
                 canvas.save()
                 canvas.translate(left, top0 + f.y - lt)
                 canvas.clipRect(0f, lt, layout.width.toFloat(), lb)

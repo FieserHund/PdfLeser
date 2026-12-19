@@ -6,6 +6,7 @@ import android.graphics.RectF
 import com.tom_roush.pdfbox.contentstream.operator.Operator
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSNumber
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
@@ -153,7 +154,10 @@ fun appendMerged(blocks: MutableList<Block>, page: List<Block>, continuous: Bool
                     blocks[li] = last.copy(
                         text = merged,
                         openEnd = first.openEnd,
-                        refs = last.refs + TextUtil.shift(first.refs, off, merged.length)
+                        refs = last.refs + TextUtil.shift(first.refs, off, merged.length),
+                        // Merken, wo im Absatz die neue PDF-Seite beginnt – sonst landet ein Sprung
+                        // vom Original in den Lesemodus erst hinter dem fortgesetzten Absatz.
+                        cont = last.cont + listOf(first.pdfPage, off) + shiftCont(first.cont, off, merged.length)
                     )
                     for (i in page.indices) if (i != ft) blocks.add(page[i])
                     return
@@ -168,14 +172,18 @@ fun appendMerged(blocks: MutableList<Block>, page: List<Block>, continuous: Bool
                         blocks[li] = last.copy(
                             text = head,
                             openEnd = false,
-                            refs = last.refs.filter { it.end <= head.length }
+                            refs = last.refs.filter { it.end <= head.length },
+                            cont = last.cont.chunked(2).filter { it.size == 2 && it[1] < head.length }.flatten()
                         )
                         val tailOff = -(last.text.length - tail.length)
+                        // Der Block beginnt mit dem Satzrest der Vorseite. Er gilt als Teil der neuen
+                        // Seite – ein Sprung dorthin zeigt so eher einen Satz zu viel als zu wenig.
                         val carried = first.copy(
                             text = merged,
                             joinPrev = false,
                             refs = TextUtil.shift(last.refs.filter { it.start >= cut }, tailOff, merged.length) +
-                                TextUtil.shift(first.refs, off, merged.length)
+                                TextUtil.shift(first.refs, off, merged.length),
+                            cont = shiftCont(first.cont, off, merged.length)
                         )
                         for (i in page.indices) blocks.add(if (i == ft) carried else page[i])
                         return
@@ -187,6 +195,10 @@ fun appendMerged(blocks: MutableList<Block>, page: List<Block>, continuous: Bool
     blocks.addAll(page)
 }
 
+/** Seitenanfänge eines Absatzes um [offset] Zeichen verschieben. */
+private fun shiftCont(cont: List<Int>, offset: Int, limit: Int): List<Int> =
+    cont.chunked(2).filter { it.size == 2 }.flatMap { listOf(it[0], (it[1] + offset).coerceIn(0, limit)) }
+
 /* =====================================================================
  *  Speicherung auf Disk (JSON Lines, eine Zeile pro PDF-Seite).
  *  Einmal extrahiert, öffnet sich ein Buch danach sofort.
@@ -194,7 +206,7 @@ fun appendMerged(blocks: MutableList<Block>, page: List<Block>, continuous: Bool
 
 object ContentStore {
     /** Wird erhöht, wenn sich die Texterkennung ändert → vorhandene Bücher werden neu aufbereitet. */
-    const val FORMAT = 6
+    const val FORMAT = 7
 
     fun pageLine(page: Int, r: PageResult): String {
         val arr = JSONArray()
@@ -503,7 +515,7 @@ class Extractor(private val ctx: Context, private val c: BookContent) {
             pages = try { PdfPages(file) } catch (e: Exception) { null }
             val w = BufferedWriter(OutputStreamWriter(FileOutputStream(Library.contentFile(ctx, c.id), true), Charsets.UTF_8))
             writer = w
-            val stripper = LineStripper()
+            var stripper = LineStripper()
             val analyzer = PageAnalyzer(pages, c.continuous)
 
             for (i in c.pagesDone until total) {
@@ -512,7 +524,18 @@ class Extractor(private val ctx: Context, private val c: BookContent) {
                 val result = try {
                     analyzer.process(d, stripper, i)
                 } catch (e: Throwable) {
-                    PageResult(emptyList(), emptyList())
+                    // Nicht sofort aufgeben: Speicher freigeben und mit einem frischen Leser
+                    // noch einmal versuchen. Erst wenn auch das scheitert, bleibt die Seite leer.
+                    if (e is CancellationException) throw e
+                    stripper = LineStripper()
+                    System.gc()
+                    try {
+                        analyzer.process(d, stripper, i)
+                    } catch (e2: Throwable) {
+                        if (e2 is CancellationException) throw e2
+                        stripper = LineStripper()
+                        PageResult(emptyList(), emptyList())
+                    }
                 }
                 w.write(ContentStore.pageLine(i, result))
                 w.write("\n")
@@ -875,6 +898,8 @@ class LineStripper : PDFTextStripper() {
         const val SUP_CHARS = "*†‡§¶,;–—-\u2212+[]() "
         /** Zeichen in tiefgestellten Stellen (Formelindizes). */
         const val SUB_CHARS = "+\u2212"
+        /** Textausgabe und eingebettete Formulare: Fehler darin überspringen statt die Seite zu verlieren. */
+        private val TOLERANT_OPS = hashSetOf("Tj", "TJ", "'", "\"", "Do", "Tf")
     }
 
     val lines = ArrayList<RawLine>()
@@ -894,6 +919,7 @@ class LineStripper : PDFTextStripper() {
     fun reset() {
         lines.clear()
         images.clear()
+        skippedRuns = 0
         clearLine()
     }
 
@@ -1051,6 +1077,10 @@ class LineStripper : PDFTextStripper() {
         return sb.toString()
     }
 
+    /** Anzahl Textstellen dieser Seite, die wegen eines Schriftfehlers übersprungen wurden. */
+    var skippedRuns = 0
+        private set
+
     override fun processOperator(operator: Operator?, operands: MutableList<COSBase>?) {
         if (operator != null && operator.name == "Do" && !operands.isNullOrEmpty()) {
             val name = operands[0]
@@ -1061,7 +1091,36 @@ class LineStripper : PDFTextStripper() {
                 } catch (e: Exception) { }
             }
         }
-        super.processOperator(operator, operands)
+        val op = operator?.name
+        if (op == null || op !in TOLERANT_OPS) {
+            super.processOperator(operator, operands)
+            return
+        }
+        // Eine defekte oder exotische Schrift (typisch bei Kursiv-/Sonderschriften) wirft hier eine
+        // Ausnahme. Früher ging dadurch die ganze PDF-Seite verloren – jetzt fehlt höchstens dieses
+        // eine Textstück, und der Rest der Seite wird normal gelesen.
+        try {
+            super.processOperator(operator, operands)
+        } catch (e: Exception) {
+            skippedRuns++
+            if (op == "Tf") {
+                // Schrift ließ sich nicht laden: Ohne Schrift liest PDFBox mit seiner Standardschrift
+                // weiter – das ergibt bei den meisten PDFs trotzdem den richtigen Text.
+                try {
+                    val ts = graphicsState.textState
+                    ts.font = null
+                    (operands?.getOrNull(1) as? COSNumber)?.let { ts.fontSize = it.floatValue() }
+                } catch (e2: Exception) { }
+            }
+        }
+    }
+
+    /** Nach einem Abbruch mitten in der Seite: die bis dahin gesammelten Zeichen trotzdem verwerten. */
+    fun salvage() {
+        try {
+            writePage()
+        } catch (e: Exception) { }
+        finishLine()
     }
 
     private fun addImage(m: Matrix) {
@@ -1142,7 +1201,13 @@ class PageAnalyzer(
         s.reset()
         s.setStartPage(index + 1)
         s.setEndPage(index + 1)
-        s.writeText(doc, NullWriter)
+        try {
+            s.writeText(doc, NullWriter)
+        } catch (e: Exception) {
+            // Seite nur teilweise lesbar: Was bis zum Fehler gelesen wurde, wird verwendet.
+            s.salvage()
+            if (s.lines.isEmpty()) throw e
+        }
         s.finishLine()
 
         // Eingebettete Rasterbilder in relative Seitenkoordinaten umrechnen.
@@ -1412,12 +1477,21 @@ class PageAnalyzer(
         pitches.sort()
         val pitch = if (pitches.isEmpty()) 0f else pitches[pitches.size / 2]
         fun detached(gap: Float, l: RawLine) = byY.size == 1 || gap > max(pitch * 1.25f, l.size * 1.3f)
+        // Kopf- und Fußzeilen sind nie größer gesetzt als der Text. Eine größere Zeile oben ist eine
+        // Überschrift (z. B. Kapitelanfang an der Stelle, wo sonst die Kopfzeile steht) und bleibt.
+        val sizes = byY.map { it.size }.sorted()
+        val typical = sizes[sizes.size / 2]
+        fun notLarger(l: RawLine) = l.size <= typical * 1.08f
 
         val topKey = if (top.y < h * 0.12f && top.text.length < 150) norm(top.text) else null
         if (topKey != null) {
             val atKnownY = headerYs.any { abs(it - top.y) < 2f }
             val isNum = isPageNumber(top.text) && detached(topGap, top)
-            if (isNum || recentTop.contains(topKey) || (atKnownY && topGap > top.size * 1.6f)) {
+            // Wiederkehrender Text oder bekannte Kopfzeilen-Position zählt nur, wenn die Zeile auch
+            // sichtbar vom Text abgesetzt ist – eine normale erste Textzeile bleibt immer stehen.
+            val repeated = recentTop.contains(topKey) && detached(topGap, top) && notLarger(top)
+            val knownSpot = atKnownY && topGap > max(top.size * 1.6f, pitch * 1.25f) && notLarger(top) && top.text.length < 100
+            if (isNum || repeated || knownSpot) {
                 lines.remove(top)
                 rememberY(headerYs, top.y)
                 cutTop = max(cutTop, (top.bottom / h + 0.004f).coerceIn(0f, 0.3f))
@@ -1428,7 +1502,9 @@ class PageAnalyzer(
         if (botKey != null) {
             val atKnownY = footerYs.any { abs(it - bottom.y) < 2f }
             val isNum = isPageNumber(bottom.text) && detached(botGap, bottom)
-            if (isNum || recentBottom.contains(botKey) || (atKnownY && botGap > bottom.size * 1.6f)) {
+            val repeated = recentBottom.contains(botKey) && detached(botGap, bottom) && notLarger(bottom)
+            val knownSpot = atKnownY && botGap > max(bottom.size * 1.6f, pitch * 1.25f) && notLarger(bottom) && bottom.text.length < 100
+            if (isNum || repeated || knownSpot) {
                 lines.remove(bottom)
                 rememberY(footerYs, bottom.y)
                 cutBottom = min(cutBottom, (bottom.top / h - 0.004f).coerceIn(0.7f, 1f))

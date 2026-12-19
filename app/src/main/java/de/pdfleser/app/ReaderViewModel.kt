@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.SystemClock
+import android.util.Log
 import android.util.LruCache
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,7 +22,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.min
 
 /** Alles, was die Nachschlage-Karte anzeigt. */
@@ -39,7 +39,7 @@ data class LookupState(
 )
 
 /** Erhöhen, wenn gespeicherte Seitenumbrüche aus älteren Versionen nicht mehr verwendet werden dürfen. */
-private const val PAGE_CACHE_VERSION = 2
+private const val PAGE_CACHE_VERSION = 3
 
 class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -133,13 +133,37 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var mismatchHandled = false
+
+    /**
+     * Die Anzeige hat festgestellt, dass ihr Zeilenumbruch nicht zu den gespeicherten Seiten passt
+     * (z. B. nach einem Wechsel der Systemschrift). Dann einmal alles neu umbrechen.
+     */
+    fun onLayoutMismatch() {
+        if (mismatchHandled || pagJob?.isActive == true) return
+        mismatchHandled = true
+        val id = bookId ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                Library.booksDir(getApplication<Application>()).listFiles()
+                    ?.filter { it.name.startsWith("$id.pages.") }?.forEach { it.delete() }
+            }
+            requestPagination(true, quiet = true)
+        }
+    }
+
     fun setSpec(base: LayoutSpec) {
         if (base == baseSpec) return
         baseSpec = base
         requestPagination(true)
     }
 
-    private fun requestPagination(reset: Boolean) {
+    /**
+     * @param quiet bei einem Neuumbruch mit unveränderten Einstellungen keine Zwischenstände zeigen
+     * (sonst würde die Anzeige kurz auf die ersten Seiten zurückfallen); das fertige Ergebnis wird
+     * als [PageSet.relayout] gemeldet, damit die Anzeige an derselben Textstelle bleibt.
+     */
+    private fun requestPagination(reset: Boolean, quiet: Boolean = false) {
         val c = content ?: return
         val base = baseSpec ?: return
         if (!reset && pagJob?.isActive == true) {
@@ -168,8 +192,9 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             // Schon einmal mit genau diesen Einstellungen umbrochen? Dann aus dem Cache laden.
             if (full && done) {
                 val cached = withContext(Dispatchers.IO) { loadPageCache(spec, blocks.size) }
+                    ?.takeIf { findCoverageGap(it, blocks, spec.showNotes) < 0 }
                 if (cached != null) {
-                    pageSet.value = PageSet(cached, blocks, spec, true)
+                    pageSet.value = PageSet(cached, blocks, spec, true, relayout = quiet)
                     verifyAnnotations(blocks, true)
                     if (pendingIncremental) {
                         pendingIncremental = false
@@ -185,7 +210,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                 var published = false
                 Paginator(LayoutFactory(spec)).paginate(blocks, from, out, check = { ensureActive() }) {
                     // Bei kompletter Neuberechnung Zwischenstände zeigen, damit die Seite sofort da ist.
-                    if (full && isActive) {
+                    if (full && !quiet && isActive) {
                         val now = SystemClock.uptimeMillis()
                         if ((!published && out.size >= 2) || now - lastPub > 150) {
                             published = true
@@ -196,10 +221,19 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 out
             }
-            pageSet.value = PageSet(result, blocks, spec, done)
+            val gap = findCoverageGap(result, blocks, spec.showNotes)
+            if (gap >= 0 && !full) {
+                // Sicherung: Beim schrittweisen Umbruch ist etwas verloren gegangen → alles neu.
+                Log.w("PdfLeser", "Lücke im Umbruch bei Block $gap – vollständiger Neuumbruch")
+                pagJob = null
+                requestPagination(true, quiet = true)
+                return@launch
+            }
+            if (gap >= 0) Log.w("PdfLeser", "Lücke im vollständigen Umbruch bei Block $gap")
+            pageSet.value = PageSet(result, blocks, spec, done, relayout = quiet)
             verifyAnnotations(blocks, done)
-            // Nur ein vollständiger Durchlauf wird gespeichert – nie ein Stückwerk aus Zwischenständen.
-            if (done && full) {
+            // Nur ein vollständiger, lückenloser Durchlauf wird gespeichert.
+            if (done && full && gap < 0) {
                 val count = blocks.size
                 viewModelScope.launch(Dispatchers.IO) { savePageCache(spec, count, result) }
             }
@@ -297,6 +331,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             when (f) {
                 is TextFrag -> sb.append("T,").append(f.block).append(',').append(f.startLine)
                     .append(',').append(f.endLine).append(',').append(f.y)
+                    .append(',').append(f.startChar).append(',').append(f.endChar)
                 is ImageFrag -> sb.append("I,").append(f.block).append(',').append(f.y)
                     .append(',').append(f.x).append(',').append(f.w).append(',').append(f.h)
             }
@@ -313,8 +348,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             val a = part.split(',')
             when (a.getOrNull(0)) {
                 "T" -> {
-                    if (a.size < 5) return null
-                    frags.add(TextFrag(a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toFloat()))
+                    if (a.size < 7) return null
+                    frags.add(
+                        TextFrag(a[1].toInt(), a[2].toInt(), a[3].toInt(), a[4].toFloat(), a[5].toInt(), a[6].toInt())
+                    )
                 }
                 "I" -> {
                     if (a.size < 6) return null
@@ -487,8 +524,14 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         val next = ps.pages.getOrNull(pageIndex + 1)?.start
         return a.bookmarks.firstOrNull { bm ->
             bm.pos >= p.start && (next == null || bm.pos < next) &&
-                ps.blocks.getOrNull(bm.pos.block)?.pdfPage == bm.pdfPage
+                onPage(ps.blocks, bm.pos, bm.pdfPage)
         }
+    }
+
+    /** Liegt die Stelle (noch) auf dieser PDF-Seite? Ältere Lesezeichen merkten sich den Absatzanfang. */
+    private fun onPage(blocks: List<Block>, p: Pos, page: Int): Boolean {
+        val b = blocks.getOrNull(p.block) ?: return false
+        return pdfPageAt(blocks, p) == page || b.pdfPage == page
     }
 
     fun bookmarkOnPdfPage(index: Int): Bookmark? = annotations?.bookmarks?.firstOrNull { it.pdfPage == index }
@@ -509,7 +552,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             val snippet = (blk as? TextBlock)?.text?.let { t ->
                 t.substring(p.start.char.coerceIn(0, t.length)).take(90).trim()
             } ?: "Abbildung"
-            a.bookmarks.add(Bookmark(a.newId(), p.start, blk.pdfPage, snippet, now))
+            a.bookmarks.add(Bookmark(a.newId(), p.start, pdfPageAt(ps.blocks, p.start), snippet, now))
         } else {
             val existing = bookmarkOnPdfPage(origPage)
             if (existing != null) {
@@ -517,9 +560,11 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                 saveAnnotations()
                 return false
             }
-            val bi = ps.blocks.indexOfFirst { it.pdfPage >= origPage }
-            val snippet = (ps.blocks.getOrNull(bi) as? TextBlock)?.text?.take(90)?.trim() ?: "Seite ${origPage + 1}"
-            a.bookmarks.add(Bookmark(a.newId(), Pos(max(bi, 0), 0), origPage, snippet, now))
+            val at = posOfPdfPage(ps.blocks, origPage) ?: Pos(0, 0)
+            val snippet = (ps.blocks.getOrNull(at.block) as? TextBlock)?.text?.let { t ->
+                t.substring(at.char.coerceIn(0, t.length)).take(90).trim()
+            } ?: "Seite ${origPage + 1}"
+            a.bookmarks.add(Bookmark(a.newId(), at, origPage, snippet, now))
         }
         saveAnnotations()
         return true
@@ -537,7 +582,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         val s = st.sel
         val blk = pageSet.value.blocks.getOrNull(s.block) as? TextBlock ?: return
         if (s.start < 0 || s.end > blk.text.length || s.end <= s.start) return
-        val h = Highlight(a.newId(), s.block, s.start, s.end, blk.text.substring(s.start, s.end), blk.pdfPage, System.currentTimeMillis())
+        val h = Highlight(
+            a.newId(), s.block, s.start, s.end, blk.text.substring(s.start, s.end), blk.pageAt(s.start),
+            System.currentTimeMillis()
+        )
         a.highlights.removeAll { it.block == s.block && it.start < s.end && s.start < it.end }
         a.highlights.add(h)
         saveAnnotations()
@@ -587,7 +635,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         }
         for (i in a.bookmarks.indices) {
             val bm = a.bookmarks[i]
-            if (blocks.getOrNull(bm.pos.block)?.pdfPage == bm.pdfPage) continue
+            if (onPage(blocks, bm.pos, bm.pdfPage)) continue
             if (!done && lastPage <= bm.pdfPage) {
                 pending = true
                 continue
@@ -604,12 +652,9 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            if (newPos == null) {
-                val bi = blocks.indexOfFirst { it.pdfPage >= bm.pdfPage }
-                if (bi >= 0) newPos = Pos(bi, 0)
-            }
+            if (newPos == null) newPos = posOfPdfPage(blocks, bm.pdfPage)
             if (newPos != null) {
-                a.bookmarks[i] = bm.copy(pos = newPos, pdfPage = blocks[newPos.block].pdfPage)
+                a.bookmarks[i] = bm.copy(pos = newPos, pdfPage = pdfPageAt(blocks, newPos))
                 changed = true
             }
         }
@@ -651,17 +696,17 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startReading() {
         val blocks = pageSet.value.blocks
-        val from = if (mode == 0) pos else Pos(max(0, blocks.indexOfFirst { it.pdfPage >= origPage }), 0)
+        val from = if (mode == 0) pos else (posOfPdfPage(blocks, origPage) ?: Pos(0, 0))
         readAloud.start(from, lang.ifEmpty { "en" }, settings.ttsRate)
     }
 
     fun currentPdfPage(): Int =
-        if (mode == 0) pageSet.value.blocks.getOrNull(pos.block)?.pdfPage ?: 0 else origPage
+        if (mode == 0) pdfPageAt(pageSet.value.blocks, pos) else origPage
 
     fun percent(): Int {
         val total = content?.totalPages?.takeIf { it > 0 } ?: book?.pageCount ?: 0
         if (total <= 0) return 0
-        val p = if (mode == 0) pageSet.value.blocks.getOrNull(pos.block)?.pdfPage ?: 0 else origPage
+        val p = if (mode == 0) pdfPageAt(pageSet.value.blocks, pos) else origPage
         return ((p + 1) * 100 / total).coerceIn(0, 100)
     }
 

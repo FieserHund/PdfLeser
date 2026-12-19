@@ -213,7 +213,9 @@ class Paginator(private val f: LayoutFactory) {
                         // Keine einzelne letzte Zeile oben auf der nächsten Seite.
                         if (end == n - 1 && end - line >= 3) end--
                         if (frags.isEmpty()) start = Pos(i, layout.getLineStart(line))
-                        frags.add(TextFrag(i, line, end - 1, y + gap))
+                        frags.add(
+                            TextFrag(i, line, end - 1, y + gap, layout.getLineStart(line), layout.getLineEnd(end - 1))
+                        )
                         y += gap + (layout.getLineBottom(end - 1) - top)
                         line = end
                         if (line < n) flush()

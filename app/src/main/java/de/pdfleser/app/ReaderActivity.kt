@@ -131,6 +131,9 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
     private var modeApplied = -1
     private var pendingJump = true
     private var pendingPdfPage = -1
+    /** Lesestelle beim Wechsel ins Original – kehrt man von derselben Seite zurück, geht es genau dorthin. */
+    private var returnPos: Pos? = null
+    private var returnPage = -1
     private var expected = -1
     private var insetTop = 0
     private var insetBottom = 0
@@ -320,6 +323,9 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
             ui = UiLayouts(spec).also { it.setColor(colors.fg, colors.ref) }
             specChanged = true
             if (modeApplied == 0) pendingJump = true
+        } else if (ps.relayout) {
+            specChanged = true
+            if (modeApplied == 0) pendingJump = true
         }
         pageSet = ps
         if (modeApplied == 0) {
@@ -337,9 +343,12 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
         val ps = pageSet
         val c = vm.content
         if (pendingPdfPage >= 0) {
-            val idx = ps.blocks.indexOfFirst { it.pdfPage >= pendingPdfPage }
-            if (idx >= 0) {
-                vm.pos = Pos(idx, 0)
+            // Läuft ein Absatz von der Vorseite herüber, beginnt die Seite mitten in diesem Absatz.
+            // Früher wurde erst zum nächsten Absatz gesprungen – der Text oben auf der PDF-Seite
+            // war dann im Lesemodus scheinbar verschwunden (er stand eine Seite davor).
+            val at = posOfPdfPage(ps.blocks, pendingPdfPage)
+            if (at != null) {
+                vm.pos = at
                 pendingPdfPage = -1
             } else if (c == null || !ps.complete) {
                 showLoading(true)
@@ -379,7 +388,8 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
     /** Zu einer gespeicherten Stelle springen (Lesezeichen, Markierung). */
     private fun jumpToPos(pos: Pos, pdfPage: Int) {
         if (modeApplied == 0) {
-            if (pageSet.blocks.getOrNull(pos.block)?.pdfPage == pdfPage) {
+            val b = pageSet.blocks.getOrNull(pos.block)
+            if (b != null && (pdfPageAt(pageSet.blocks, pos) == pdfPage || b.pdfPage == pdfPage)) {
                 vm.pos = pos
                 pendingJump = true
                 tryJump()
@@ -426,10 +436,20 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
 
     private fun toggleMode() {
         if (vm.mode == 0) {
-            vm.origPage = pageSet.blocks.getOrNull(vm.pos.block)?.pdfPage ?: vm.origPage
+            if (pageSet.blocks.isNotEmpty()) vm.origPage = pdfPageAt(pageSet.blocks, vm.pos)
+            returnPos = vm.pos
+            returnPage = vm.origPage
             vm.mode = 1
         } else {
-            pendingPdfPage = vm.origPage
+            val back = returnPos
+            if (back != null && vm.origPage == returnPage) {
+                // Im Original nicht weitergeblättert: genau zur vorherigen Lesestelle zurück.
+                vm.pos = back
+                pendingPdfPage = -1
+            } else {
+                pendingPdfPage = vm.origPage
+            }
+            returnPos = null
             vm.mode = 0
         }
         vm.savePosition()
@@ -824,7 +844,8 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
             val idx = pageIndexOf(pageSet.pages, Pos(block, start))
             if (idx != pager.currentItem) pager.setCurrentItem(idx, true)
         } else if (modeApplied == 1) {
-            val p = pageSet.blocks.getOrNull(block)?.pdfPage ?: return
+            if (pageSet.blocks.getOrNull(block) == null) return
+            val p = pdfPageAt(pageSet.blocks, Pos(block, start))
             if (p != pager.currentItem && p < (pager.adapter?.itemCount ?: 0)) pager.setCurrentItem(p, true)
         }
     }
@@ -1215,6 +1236,10 @@ class ReaderActivity : AppCompatActivity(), ReaderPageView.Host, OriginalPageVie
     }
 
     override fun speakingRange(): TextRange? = speaking
+
+    override fun onLayoutMismatch() {
+        vm.onLayoutMismatch()
+    }
 
     override fun pageHasBookmark(pageIndex: Int): Boolean = vm.bookmarkOnPage(pageSet, pageIndex) != null
 

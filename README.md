@@ -127,7 +127,9 @@ Version; die App meldet sie beim Start („Update verfügbar“) und installiert
 
 ### So läuft ein Update danach
 
-1. Neue ZIP entpacken und den Inhalt in deinen `PdfLeser`-Ordner kopieren (Dateien ersetzen).
+1. Neue ZIP entpacken und den **Inhalt** in deinen `PdfLeser`-Ordner kopieren (Dateien ersetzen).
+   Den Ordner selbst nicht löschen: Darin liegt der versteckte Ordner `.git`, an dem GitHub Desktop
+   das Projekt erkennt. Fehlt er, legt GitHub Desktop eine neue Kopie an und das Update kommt nie an.
 2. GitHub Desktop: unten kurz beschreiben (z. B. „Wörterbuch“) → *Commit to main* → *Push origin*.
 3. Ca. 5 Minuten warten, App öffnen → „Update verfügbar“ → **Installieren**.
    Beim allerersten Mal fragt Android, ob der PDF Leser Apps installieren darf →
