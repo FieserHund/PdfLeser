@@ -15,6 +15,12 @@ object NoteResolver {
         RegexOption.IGNORE_CASE
     )
 
+    /** Überschrift eines Literaturverzeichnisses oder Anmerkungsteils („■ REFERENCES“, „Literatur:“)? */
+    fun isSectionHeading(text: String): Boolean {
+        val t = text.trim().trimStart { !it.isLetterOrDigit() }
+        return t.length <= 60 && HEADING.matches(t)
+    }
+
     /** So beginnt ein Eintrag: [12] · (12) · 12. · 12) · 12 Großbuchstabe */
     private val ENTRY = listOf(
         Regex("""^\[(\d{1,4})]\s*"""),
@@ -80,7 +86,7 @@ object NoteResolver {
         for ((i, b) in blocks.withIndex()) {
             if (b !is TextBlock) continue
             val t = b.text.trim()
-            if (t.length <= 60 && HEADING.matches(t)) {
+            if (isSectionHeading(t)) {
                 inSection = true
                 lastWasEntry = false
                 continue

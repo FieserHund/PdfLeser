@@ -22,6 +22,7 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /** Alles, was die Nachschlage-Karte anzeigt. */
 data class LookupState(
@@ -36,6 +37,9 @@ data class LookupState(
     val saved: Boolean = false,
     val highlight: Highlight? = null
 )
+
+/** Erhöhen, wenn gespeicherte Seitenumbrüche aus älteren Versionen nicht mehr verwendet werden dürfen. */
+private const val PAGE_CACHE_VERSION = 2
 
 class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -82,7 +86,6 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     private var baseSpec: LayoutSpec? = null
     private var pagJob: Job? = null
-    private var pagCount = 0
     private var pendingIncremental = false
     private var lookupJob: Job? = null
 
@@ -146,7 +149,6 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         pagJob?.cancel()
         pendingIncremental = false
         val prev = if (reset) PageSet.EMPTY else pageSet.value
-        val prevCount = if (reset) 0 else pagCount
 
         pagJob = viewModelScope.launch {
             val done = c.finished || c.error != null
@@ -160,14 +162,13 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             }
             val spec = base.copy(lang = lang.ifEmpty { "en" })
             val specChanged = prev.spec != null && prev.spec != spec
-            val (keep, from) = if (reset || specChanged) Pair(0, Pos(0, 0)) else resumePoint(prev.pages, prevCount)
+            val (keep, from) = if (reset || specChanged) Pair(0, Pos(0, 0)) else resumePoint(prev, blocks)
             val full = keep == 0
 
             // Schon einmal mit genau diesen Einstellungen umbrochen? Dann aus dem Cache laden.
             if (full && done) {
                 val cached = withContext(Dispatchers.IO) { loadPageCache(spec, blocks.size) }
                 if (cached != null) {
-                    pagCount = blocks.size
                     pageSet.value = PageSet(cached, blocks, spec, true)
                     verifyAnnotations(blocks, true)
                     if (pendingIncremental) {
@@ -195,10 +196,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 out
             }
-            pagCount = blocks.size
             pageSet.value = PageSet(result, blocks, spec, done)
             verifyAnnotations(blocks, done)
-            if (done) {
+            // Nur ein vollständiger Durchlauf wird gespeichert – nie ein Stückwerk aus Zwischenständen.
+            if (done && full) {
                 val count = blocks.size
                 viewModelScope.launch(Dispatchers.IO) { savePageCache(spec, count, result) }
             }
@@ -210,20 +211,39 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Ab welcher Seite muss nach neuen Blöcken neu umbrochen werden? */
-    private fun resumePoint(pages: List<Page>, prevCount: Int): Pair<Int, Pos> {
-        if (pages.isEmpty() || prevCount <= 0) return Pair(0, Pos(0, 0))
-        val changed = prevCount - 1
+    /**
+     * Ab welcher Seite muss nach neuen Blöcken neu umbrochen werden?
+     *
+     * Neue PDF-Seiten hängen nicht nur hinten an: Läuft ein Absatz über die Seitengrenze, wird sein
+     * Rest an den Absatz der Vorseite angefügt – auch wenn dahinter schon eine Abbildung oder Fußnote
+     * steht. Früher wurde nur der letzte Block als geändert angesehen; landete die Abbildung auf
+     * einer eigenen Bildschirmseite, wurde der angefügte Rest nie umbrochen und fehlte im Lesemodus.
+     * Jetzt wird der erste tatsächlich geänderte Block gesucht (unveränderte Blöcke sind dieselben
+     * Objekte) und ab der ersten Seite neu umbrochen, auf der er oder etwas Späteres steht.
+     */
+    private fun resumePoint(prev: PageSet, blocks: List<Block>): Pair<Int, Pos> {
+        val pages = prev.pages
+        val old = prev.blocks
+        if (pages.isEmpty() || old.isEmpty()) return Pair(0, Pos(0, 0))
+        var changed = min(old.size, blocks.size)
+        for (i in 0 until changed) {
+            if (old[i] !== blocks[i]) {
+                changed = i
+                break
+            }
+        }
         var first = pages.size
         for (k in pages.indices.reversed()) {
             if (pages[k].frags.any { it.block >= changed }) first = k else break
         }
         if (first >= pages.size) first = pages.size - 1
+        if (first <= 0) return Pair(0, Pos(0, 0))
         return Pair(first, pages[first].start)
     }
 
     /* ---------- Seiten-Cache (eine Datei pro Buch und Darstellung) ---------- */
 
-    private fun cacheKey(spec: LayoutSpec): String = "v${ContentStore.FORMAT}|$spec"
+    private fun cacheKey(spec: LayoutSpec): String = "v${ContentStore.FORMAT}|p$PAGE_CACHE_VERSION|$spec"
 
     private fun pageCacheFile(spec: LayoutSpec): File {
         val h = cacheKey(spec).hashCode().toUInt().toString(16)

@@ -194,7 +194,7 @@ fun appendMerged(blocks: MutableList<Block>, page: List<Block>, continuous: Bool
 
 object ContentStore {
     /** Wird erhöht, wenn sich die Texterkennung ändert → vorhandene Bücher werden neu aufbereitet. */
-    const val FORMAT = 5
+    const val FORMAT = 6
 
     fun pageLine(page: Int, r: PageResult): String {
         val arr = JSONArray()
@@ -907,7 +907,10 @@ class LineStripper : PDFTextStripper() {
     override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
         if (textPositions.isNullOrEmpty()) return
         for (tp in textPositions) {
-            val u = tp.unicode ?: continue
+            val raw = tp.unicode ?: continue
+            // Manche Schriften legen Zeichen in den privaten Unicode-Bereich, den die App intern
+            // als Markierung nutzt – solche Zeichen sind ohnehin nicht darstellbar.
+            val u = if (raw.any { TextUtil.isMarkChar(it) }) raw.filterNot { TextUtil.isMarkChar(it) } else raw
             if (u.isEmpty()) continue
             val space = TextUtil.isSpaceLike(u)
             val x = tp.xDirAdj
@@ -1123,6 +1126,8 @@ class PageAnalyzer(
         var note = false
         /** true, wenn in diesem Absatz wirklich eine Fußnotennummer steht. */
         var hasMarker = false
+        /** Die Fußnoten, die aus diesem Absatz gelesen wurden (nur bei hasMarker). */
+        val footnotes = ArrayList<Footnote>()
         var lastFull = false
         fun canJoin(continuous: Boolean): Boolean = !heading && !note && (continuous || (!firstIndented && !bullet))
     }
@@ -1172,10 +1177,23 @@ class PageAnalyzer(
         val body = bodySize()
         val paras = buildParagraphs(lines, w, body)
         markNotes(paras, h, body)
-        val notes = collectFootnotes(paras, index)
+        collectFootnotes(paras, index)
         // Nur was eine Fußnotennummer trägt, verschwindet aus dem Lesefluss. Kleingedrucktes
         // ohne Nummer (Tabellen, Bildunterschriften) bleibt lieber sichtbar.
         for (p in paras) p.note = p.note && p.hasMarker
+
+        // Absatztexte einmal bilden; daraus wird auch geprüft, ob die Fußnoten zitiert werden.
+        val texts = Array(paras.size) { "" }
+        val founds = Array<List<Ref>>(paras.size) { emptyList() }
+        for ((i, p) in paras.withIndex()) {
+            val sb = StringBuilder()
+            for (l in p.lines) TextUtil.append(sb, l.text)
+            val (t, f) = TextUtil.extractRefs(sb.toString().trim())
+            texts[i] = t
+            founds[i] = f
+        }
+        confirmNotes(paras, texts, founds)
+        val notes = paras.flatMap { if (it.note) it.footnotes else emptyList() }
         val markers = notes.mapNotNull { it.marker.ifEmpty { null } }.toHashSet()
 
         val figures = if (!allowFigures || pdf == null) emptyList<RectF>()
@@ -1193,9 +1211,8 @@ class PageAnalyzer(
             }
             if (pi < paras.size) {
                 val p = paras[pi]
-                val sb = StringBuilder()
-                for (l in p.lines) TextUtil.append(sb, l.text)
-                val (text, found) = TextUtil.extractRefs(sb.toString().trim())
+                val text = texts[pi]
+                val found = founds[pi]
                 if (text.isNotEmpty()) {
                     val refs = if (p.note || p.heading) found.filter { !it.cite }
                     else withBracketRefs(text, withPlainRefs(text, found, markers))
@@ -1241,9 +1258,49 @@ class PageAnalyzer(
                 }
             }
             flush()
-            if (p.hasMarker) out.addAll(local)
+            if (p.hasMarker) {
+                p.footnotes.addAll(local)
+                out.addAll(local)
+            }
         }
         return out
+    }
+
+    /**
+     * Ist der kleingedruckte Block am Seitenende wirklich ein Fußnotenbereich? Nur dann verschwindet
+     * er aus dem Lesefluss. Bedingungen:
+     *  – Er steht nicht unter einer Überschrift wie „Literatur“, „References“ oder „Anmerkungen“
+     *    (dann ist es das Literaturverzeichnis, das gelesen werden soll).
+     *  – Der Fließtext derselben Seite verweist auf mindestens die Hälfte seiner Nummern.
+     *    Eine kleingedruckte Tabelle mit Zeilen „1 …, 2 …, 3 …“ bleibt so sichtbar.
+     * Alles andere bleibt im Text – lieber eine Fußnote zu viel lesen als Text verlieren.
+     */
+    private fun confirmNotes(paras: List<Para>, texts: Array<String>, founds: Array<List<Ref>>) {
+        val run = paras.indices.filter { paras[it].note }
+        if (run.isEmpty()) return
+        val firstNote = run.first()
+        val underListHeading = (0 until firstNote).any { NoteResolver.isSectionHeading(texts[it]) }
+        val noteMarkers = run.flatMap { i -> paras[i].footnotes.mapNotNull { it.marker.ifEmpty { null } } }.distinct()
+        var accept = !underListHeading && noteMarkers.isNotEmpty()
+        if (accept) {
+            val cited = HashSet<String>()
+            val bodyText = StringBuilder()
+            for ((i, p) in paras.withIndex()) {
+                if (p.note || p.heading) continue
+                for (r in founds[i]) if (r.cite) cited.addAll(NoteResolver.markers(r.marker))
+                bodyText.append(texts[i]).append('\n')
+            }
+            val plain = HashSet<String>()
+            for (m in PLAIN_REF.findAll(bodyText)) m.groups[1]?.value?.let { plain.add(it) }
+            val hits = noteMarkers.count { it in cited || it in plain }
+            accept = hits * 2 >= noteMarkers.size
+        }
+        if (!accept) {
+            for (i in run) {
+                paras[i].note = false
+                paras[i].footnotes.clear()
+            }
+        }
     }
 
     /**
@@ -1345,11 +1402,21 @@ class PageAnalyzer(
         val bottom = byY.last()
         val topGap = if (byY.size > 1) byY[1].y - top.y else Float.MAX_VALUE
         val botGap = if (byY.size > 1) bottom.y - byY[byY.size - 2].y else Float.MAX_VALUE
+        // Üblicher Zeilenabstand: Eine Seitenzahl steht deutlich abgesetzt vom Text. Eine Zahl oder
+        // ein kurzes Wort direkt in der Zeile darunter ist Text („… im Jahr / 1990“) und bleibt.
+        val pitches = ArrayList<Float>()
+        for (k in 1 until byY.size) {
+            val d = byY[k].y - byY[k - 1].y
+            if (d > byY[k].size * 0.5f && d < byY[k].size * 3f) pitches.add(d)
+        }
+        pitches.sort()
+        val pitch = if (pitches.isEmpty()) 0f else pitches[pitches.size / 2]
+        fun detached(gap: Float, l: RawLine) = byY.size == 1 || gap > max(pitch * 1.25f, l.size * 1.3f)
 
         val topKey = if (top.y < h * 0.12f && top.text.length < 150) norm(top.text) else null
         if (topKey != null) {
             val atKnownY = headerYs.any { abs(it - top.y) < 2f }
-            val isNum = PAGE_NUM.matches(TextUtil.stripRefs(top.text))
+            val isNum = isPageNumber(top.text) && detached(topGap, top)
             if (isNum || recentTop.contains(topKey) || (atKnownY && topGap > top.size * 1.6f)) {
                 lines.remove(top)
                 rememberY(headerYs, top.y)
@@ -1360,7 +1427,7 @@ class PageAnalyzer(
         val botKey = if (bottom !== top && bottom.y > h * 0.88f && bottom.text.length < 150) norm(bottom.text) else null
         if (botKey != null) {
             val atKnownY = footerYs.any { abs(it - bottom.y) < 2f }
-            val isNum = PAGE_NUM.matches(TextUtil.stripRefs(bottom.text))
+            val isNum = isPageNumber(bottom.text) && detached(botGap, bottom)
             if (isNum || recentBottom.contains(botKey) || (atKnownY && botGap > bottom.size * 1.6f)) {
                 lines.remove(bottom)
                 rememberY(footerYs, bottom.y)
@@ -1372,6 +1439,15 @@ class PageAnalyzer(
         remember(recentTop, topKey)
         remember(recentBottom, botKey)
         return lines
+    }
+
+    /** Sieht die Zeile wie eine Seitenzahl aus? Römisch nur als gültige Zahl („xiv“, nicht „did“). */
+    private fun isPageNumber(raw: String): Boolean {
+        val t = TextUtil.stripRefs(raw)
+        if (!PAGE_NUM.matches(t)) return false
+        if (t.any { it.isDigit() }) return true
+        val roman = t.lowercase(Locale.ROOT).filter { it.isLetter() }.removePrefix("page").removePrefix("seite")
+        return roman.isNotEmpty() && STRICT_ROMAN.matches(roman)
     }
 
     /** Liest die gedruckte Seitenzahl – arabisch („12“, „Seite 12“) oder römisch („xiv“). */
@@ -1621,6 +1697,7 @@ class PageAnalyzer(
     }
 
     companion object {
+        private val STRICT_ROMAN = Regex("""^m{0,3}(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$""")
         private val ARABIC = Regex("""(?:^|\s)(?:page|seite|s\.)?\s*(\d{1,4})(?:\s*(?:of|von|/)\s*\d{1,4})?$""", RegexOption.IGNORE_CASE)
 
         /** Römische Zahl in einen Wert umrechnen (Vorworte sind oft so nummeriert). */
